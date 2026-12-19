@@ -25,39 +25,34 @@ export function activate(context: vscode.ExtensionContext) {
 	// Create and register CodeLens provider
 	const codeLensProvider = new GinkgoCodeLensProvider(controller);
 	context.subscriptions.push(
+		codeLensProvider,
 		vscode.languages.registerCodeLensProvider(
 			{ language: 'go', pattern: '**/*_test.go' },
 			codeLensProvider
 		)
 	);
 
-	// Register run test command
+	// Run/debug a single test item from a CodeLens; shown as a cancellable notification.
+	const runFromLens = (profile: vscode.TestRunProfile, title: string) =>
+		async (testItem?: vscode.TestItem) => {
+			if (!testItem) { return; }
+			await vscode.window.withProgress(
+				{ location: vscode.ProgressLocation.Notification, title, cancellable: true },
+				(_progress, token) => controller.runHandler(new vscode.TestRunRequest([testItem], [], profile), token)
+			);
+		};
+
 	context.subscriptions.push(
-		vscode.commands.registerCommand('ginkgo-test-adapter.runTest', async (testItem: vscode.TestItem) => {
-			if (testItem) {
-				const tokenSource = new vscode.CancellationTokenSource();
-				try {
-					const request = new vscode.TestRunRequest([testItem], [], controller.runProfile);
-					await controller.runHandler(request, tokenSource.token);
-				} finally {
-					tokenSource.dispose();
-				}
-			}
-		})
+		vscode.commands.registerCommand('ginkgo-test-adapter.runTest', (item?: vscode.TestItem) =>
+			runFromLens(controller.runProfile, `Ginkgo: running ${item?.label ?? 'test'}`)(item)),
+		vscode.commands.registerCommand('ginkgo-test-adapter.debugTest', (item?: vscode.TestItem) =>
+			runFromLens(controller.debugProfile, `Ginkgo: debugging ${item?.label ?? 'test'}`)(item)),
 	);
 
-	// Register debug test command
+	// Register refresh tests command
 	context.subscriptions.push(
-		vscode.commands.registerCommand('ginkgo-test-adapter.debugTest', async (testItem: vscode.TestItem) => {
-			if (testItem) {
-				const tokenSource = new vscode.CancellationTokenSource();
-				try {
-					const request = new vscode.TestRunRequest([testItem], [], controller.debugProfile);
-					await controller.runHandler(request, tokenSource.token);
-				} finally {
-					tokenSource.dispose();
-				}
-			}
+		vscode.commands.registerCommand('ginkgo-test-adapter.refreshTests', async () => {
+			await controller.refresh();
 		})
 	);
 

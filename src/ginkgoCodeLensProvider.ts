@@ -11,6 +11,10 @@ export class GinkgoCodeLensProvider implements vscode.CodeLensProvider {
 
     constructor(private controller: GinkgoTestController) {}
 
+    public dispose(): void {
+        this._onDidChangeCodeLenses.dispose();
+    }
+
     /**
      * Trigger a refresh of all code lenses
      */

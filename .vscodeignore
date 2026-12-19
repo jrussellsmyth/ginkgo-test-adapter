@@ -15,3 +15,6 @@ out.json
 report.json
 TODO.md
 scripts/**
+ginkgo-example/**
+commits.txt
+**/.DS_Store

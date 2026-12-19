@@ -4,25 +4,27 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { constants } from './constants';
+import {
+    RunKind,
+    RunOutcome,
+    SpecReport,
+    SuiteJson,
+    buildDiscoveryArgs,
+    buildRunArgs,
+    classifyOutcome,
+    describeOutcome,
+    indexReports,
+    isNoSuitesOutput,
+    makeContainerKey,
+    makeLeafKey,
+    resolveSuiteKey,
+    specResult,
+} from './ginkgoLogic';
 
-
-type SuiteJson = {
-    SuitePath: string;
-    SuiteDescription: string;
-    SpecReports: SpecReport[];
-};
-type SpecReport = {
-    ContainerHierarchyTexts?: string[];
-    ContainerHierarchyLocations?: any[];
-    LeafNodeText?: string;
-    LeafNodeLocation?: any;
-    State?: string;
-    Failure?: { Message: string };
-};
-
-type FullTestItemMeta = {
+export type FullTestItemMeta = {
     type: 'suite' | 'container' | 'leaf';
     suiteKey: string;
+    /** Absolute directory of the suite's package. */
     suitePath: string;
     itemLabel?: string;
     containerPath?: string[];
@@ -30,27 +32,38 @@ type FullTestItemMeta = {
     line?: number;
     leafText?: string;
     leafKey?: string;
-    fallbackLeafKey?: string;
     containerKey?: string;
-    descendantLeafKeys?: Set<string>;
-}
+};
+
+type RunTarget = {
+    kind: RunKind;
+    /** Items whose results are reported (root items for an 'all' run). */
+    items: vscode.TestItem[];
+    cwd: string;
+    meta?: FullTestItemMeta;
+};
+
+/** Marks spec ids so a container and a spec with the same text never share an id. */
+const LEAF_ID_MARK = '\u2022';
 
 export class GinkgoTestController {
     controller: vscode.TestController;
     watcher: vscode.FileSystemWatcher;
     outputChannel: vscode.OutputChannel;
     itemMeta = new WeakMap<vscode.TestItem, FullTestItemMeta | undefined>();
-    // reverse lookup maps
-    leafKeyToTestItem = new Map<string, vscode.TestItem>();
-    containerKeyToLeafKeys = new Map<string, Set<string>>();
     context: vscode.ExtensionContext;
     onDidDiscoverTests?: () => void;
     runProfile: vscode.TestRunProfile;
     debugProfile: vscode.TestRunProfile;
-    // debounce / single-flight state for file-change triggered discovery
+
     private _changeDebounceTimer: ReturnType<typeof setTimeout> | undefined = undefined;
-    private _discoveryInProgress = false;
+    private _discoveryLoop: Promise<void> | undefined = undefined;
     private _discoveryPending = false;
+    private _disposed = false;
+    private _activeProcs = new Set<cp.ChildProcess>();
+    private _disposables: vscode.Disposable[] = [];
+    /** Workspace folders we already warned about, so a broken setup doesn't pop up on every save. */
+    private _warnedWorkspaces = new Set<string>();
 
     constructor(context: vscode.ExtensionContext) {
         this.context = context;
@@ -60,14 +73,8 @@ export class GinkgoTestController {
         this.controller.resolveHandler = async (item) => {
             if (!item) {
                 // root: discover workspace packages with *_test.go
-                await this.discoverWorkspace();
-                return;
+                await this.scheduleDiscovery();
             }
-
-            // If a file item, run bootstrap discovery for that file and populate children
-            // if (item.uri && item.uri.fsPath.endsWith('_test.go')) {
-            //     await this.discoverFile(item);
-            // }
         };
 
         this.runProfile = this.controller.createRunProfile('Run', vscode.TestRunProfileKind.Run, this.runHandler.bind(this));
@@ -78,7 +85,14 @@ export class GinkgoTestController {
         this.watcher.onDidCreate((uri) => this.onTestsChanged(uri));
         this.watcher.onDidDelete((uri) => this.onTestsChanged(uri));
 
-        context.subscriptions.push(this.controller, this.watcher);
+        this._disposables.push(
+            vscode.workspace.onDidChangeConfiguration((e) => {
+                if (e.affectsConfiguration(constants.configurationSection)) {
+                    this.scheduleDiscovery();
+                }
+            }),
+            vscode.workspace.onDidChangeWorkspaceFolders(() => { this.scheduleDiscovery(); }),
+        );
     }
 
     // Configuration helpers
@@ -97,513 +111,503 @@ export class GinkgoTestController {
         return config.get<string[]>('buildTags', constants.defaultBuildTags);
     }
 
-    dispose(): any {
+    dispose(): void {
+        this._disposed = true;
         if (this._changeDebounceTimer !== undefined) {
             clearTimeout(this._changeDebounceTimer);
             this._changeDebounceTimer = undefined;
         }
+        for (const p of this._activeProcs) {
+            try { p.kill(); } catch { }
+        }
+        this._activeProcs.clear();
+        this._disposables.forEach((d) => { try { d.dispose(); } catch { } });
+        this._disposables = [];
         try { this.watcher.dispose(); } catch { }
         try { this.controller.dispose(); } catch { }
         try { this.outputChannel.dispose(); } catch { }
     }
 
+    // ---- discovery scheduling ----------------------------------------------------
+
     onTestsChanged(_uri: vscode.Uri) {
-        // Debounce: reset the timer on every event so that a burst of rapid saves
-        // (auto-save, formatters, etc.) collapses into a single discovery run.
+        // Debounce: a burst of rapid saves collapses into a single discovery run.
         if (this._changeDebounceTimer !== undefined) {
             clearTimeout(this._changeDebounceTimer);
         }
         this._changeDebounceTimer = setTimeout(() => {
             this._changeDebounceTimer = undefined;
-            this._scheduleDiscovery();
+            this.scheduleDiscovery();
         }, 500);
     }
 
-    private _scheduleDiscovery() {
-        if (this._discoveryInProgress) {
-            // A run is already in flight — record that another pass is needed once
-            // it finishes so we never drop a change that arrived mid-run.
+    /**
+     * Single-flight discovery. If a pass is running, another is queued (at most one) and the
+     * returned promise resolves once the queue drains. Never rejects.
+     */
+    scheduleDiscovery(): Promise<void> {
+        if (this._discoveryLoop) {
             this._discoveryPending = true;
-            return;
+            return this._discoveryLoop;
         }
-        this._runDiscovery();
-    }
-
-    private async _runDiscovery() {
-        this._discoveryInProgress = true;
-        this._discoveryPending = false;
-        try {
-            await this.discoverWorkspace();
-        } finally {
-            this._discoveryInProgress = false;
-            // If a change arrived while we were running, do one more pass.
-            if (this._discoveryPending) {
-                this._discoveryPending = false;
-                await this._runDiscovery();
+        this._discoveryLoop = (async () => {
+            // Ensure `_discoveryLoop` is assigned before the first pass can finish.
+            await Promise.resolve();
+            try {
+                do {
+                    this._discoveryPending = false;
+                    try {
+                        await this.discoverWorkspace();
+                    } catch (e) {
+                        this.outputChannel.appendLine(`Discovery failed unexpectedly: ${String(e)}`);
+                    }
+                } while (this._discoveryPending && !this._disposed);
+            } finally {
+                this._discoveryLoop = undefined;
             }
-        }
+        })();
+        return this._discoveryLoop;
     }
 
-    // discover suites in all workspace folders
+    /** Explicitly refresh the workspace tests. */
+    async refresh() {
+        this.outputChannel.appendLine('Manual refresh triggered.');
+        await this.scheduleDiscovery();
+    }
+
+    // ---- discovery -----------------------------------------------------------------
+
     async discoverWorkspace() {
-        // Instead of clearing all items first, we'll track which suites we've seen
-        // and only remove ones that no longer exist after discovery
+        if (this._disposed) { return; }
+        this.outputChannel.appendLine('Starting workspace discovery...');
         const seenSuiteIds = new Set<string>();
+        const failedWorkspaces = new Set<string>();
         const workspaceFolders = vscode.workspace.workspaceFolders || [];
 
-        // Mark all existing suites as busy during discovery
-        this.controller.items.forEach((i) => {
-            i.busy = true;
-        });
-
-        // Build fresh lookup maps so stale entries are never retained across discoveries
-        const tempLeafKeyToTestItem = new Map<string, vscode.TestItem>();
-        const tempContainerKeyToLeafKeys = new Map<string, Set<string>>();
-
-        for (const ws of workspaceFolders) {
-            const discoveredIds = await this.loadWorkspaceTests(ws, tempLeafKeyToTestItem, tempContainerKeyToLeafKeys);
-            discoveredIds.forEach(id => seenSuiteIds.add(id));
+        if (workspaceFolders.length === 0) {
+            this.outputChannel.appendLine('No workspace folders found.');
         }
 
-        // Atomically replace the member lookup maps with the freshly built ones
-        this.leafKeyToTestItem = tempLeafKeyToTestItem;
-        this.containerKeyToLeafKeys = tempContainerKeyToLeafKeys;
+        this.controller.items.forEach((i) => { i.busy = true; });
 
-        // Remove suites that were not discovered
-        const toDelete: string[] = [];
-        this.controller.items.forEach((i) => {
-            if (!seenSuiteIds.has(i.id)) {
-                toDelete.push(i.id);
-            } else {
-                i.busy = false;
+        try {
+            for (const ws of workspaceFolders) {
+                const result = await this.loadWorkspaceTests(ws);
+                result.suiteIds.forEach((id) => seenSuiteIds.add(id));
+                if (!result.ok) { failedWorkspaces.add(ws.uri.fsPath); }
             }
-        });
-        toDelete.forEach(id => this.controller.items.delete(id));
 
-        // Notify that tests have been discovered
+            // Remove suites that disappeared, but never from a workspace whose discovery failed:
+            // a compile error must not wipe the tree.
+            const toDelete: string[] = [];
+            this.controller.items.forEach((i) => {
+                if (seenSuiteIds.has(i.id)) { return; }
+                const owner = i.uri ? vscode.workspace.getWorkspaceFolder(i.uri) : undefined;
+                if (owner && failedWorkspaces.has(owner.uri.fsPath)) { return; }
+                toDelete.push(i.id);
+            });
+            toDelete.forEach((id) => this.controller.items.delete(id));
+            this.outputChannel.appendLine(`Workspace discovery finished. Found ${seenSuiteIds.size} suites.`);
+        } finally {
+            this.controller.items.forEach((i) => { i.busy = false; });
+        }
+
         if (this.onDidDiscoverTests) {
             this.onDidDiscoverTests();
         }
     }
 
-    // run ginkgo dry-run from the entrypoint to build the suite tree
-    async loadWorkspaceTests(ws: vscode.WorkspaceFolder, leafKeyToTestItem: Map<string, vscode.TestItem>, containerKeyToLeafKeys: Map<string, Set<string>>): Promise<string[]> {
-        const discoveredSuiteIds: string[] = [];
-
+    /** Run `ginkgo run --dry-run` for a workspace folder and build the suite tree from the report. */
+    async loadWorkspaceTests(ws: vscode.WorkspaceFolder): Promise<{ suiteIds: string[]; ok: boolean }> {
+        const suiteIds: string[] = [];
         const cwd = ws.uri.fsPath;
-        const outJson = path.join(os.tmpdir(), `ginkgo_discovery_${Date.now()}_${process.pid}.json`);
-        const args = ['run', '--dry-run', `--json-report=${outJson}`, '-r'];
+        const ginkgoPath = this.getGinkgoPath();
+        const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ginkgo-discovery-'));
+        const outJson = path.join(outDir, 'report.json');
+        const args = buildDiscoveryArgs(outJson, this.getBuildTags());
 
-        // Add build tags if configured
-        const buildTags = this.getBuildTags();
-        if (buildTags.length > 0) {
-            args.push(`--tags=${buildTags.join(',')}`);
+        this.outputChannel.appendLine(`Loading tests for workspace ${ws.name}: ${ginkgoPath} ${args.join(' ')}`);
+
+        let collected = '';
+        try {
+            const outcome = await this.spawnProcess(ginkgoPath, args, {
+                cwd,
+                onOutput: (s) => { collected += s; this.outputChannel.append(s); },
+            });
+
+            const hasReport = fs.existsSync(outJson);
+            if (outcome.spawnError) {
+                this.reportDiscoveryFailure(ws, outcome.spawnError);
+                return { suiteIds, ok: false };
+            }
+            if (!hasReport) {
+                if (outcome.code === 0 || isNoSuitesOutput(collected)) {
+                    this._warnedWorkspaces.delete(cwd);
+                    return { suiteIds, ok: true };
+                }
+                this.reportDiscoveryFailure(ws, describeOutcome(outcome));
+                return { suiteIds, ok: false };
+            }
+
+            let reports: SuiteJson[];
+            try {
+                reports = JSON.parse(fs.readFileSync(outJson, 'utf8')) as SuiteJson[];
+            } catch (e) {
+                this.reportDiscoveryFailure(ws, `could not parse the ginkgo report: ${String(e)}`);
+                return { suiteIds, ok: false };
+            }
+
+            for (const report of reports) {
+                suiteIds.push(this.buildSuite(ws, report));
+            }
+
+            // A non-zero exit with a usable report (e.g. one suite failed to compile under --keep-going)
+            // keeps what we found, but the workspace is flagged so missing suites aren't deleted.
+            if (outcome.code !== 0) {
+                this.reportDiscoveryFailure(ws, `ginkgo exited with code ${outcome.code}; some suites may be missing`);
+                return { suiteIds, ok: false };
+            }
+            this._warnedWorkspaces.delete(cwd);
+            return { suiteIds, ok: true };
+        } finally {
+            try { fs.rmSync(outDir, { recursive: true, force: true }); } catch { }
         }
+    }
+
+    private reportDiscoveryFailure(ws: vscode.WorkspaceFolder, message: string) {
+        const full = `Ginkgo discovery failed for ${ws.name}: ${message}`;
+        this.outputChannel.appendLine(full);
+        const key = ws.uri.fsPath;
+        if (!this._warnedWorkspaces.has(key)) {
+            this._warnedWorkspaces.add(key);
+            vscode.window.showWarningMessage(`${full}. See the "Ginkgo Test Adapter" output for details.`);
+        }
+    }
+
+    /** Build or update the tree for one suite report. Returns the suite item id. */
+    buildSuite(ws: vscode.WorkspaceFolder, report: SuiteJson): string {
+        const suitePath = resolveSuiteKey(ws.uri.fsPath, report.SuitePath);
+        const suiteKey = suitePath;
+        const suiteLabel = report.SuiteDescription;
+        const suiteId = `${suitePath}::${suiteLabel}`;
+
+        let suiteItem = this.controller.items.get(suiteId);
+        if (!suiteItem) {
+            suiteItem = this.controller.createTestItem(suiteId, suiteLabel, vscode.Uri.file(suitePath));
+            suiteItem.range = new vscode.Range(new vscode.Position(0, 0), new vscode.Position(0, 0));
+            this.controller.items.add(suiteItem);
+        }
+        this.itemMeta.set(suiteItem, { type: 'suite', suiteKey, suitePath, itemLabel: suiteLabel });
+        suiteItem.busy = true;
 
         try {
-            await this.execProcess(this.getGinkgoPath(), args, { cwd });
-        } catch (e) {
-            // continue
-            // improve error handling later
-        }
-        if (fs.existsSync(outJson)) {
-            const raw = fs.readFileSync(outJson, 'utf8');
-            try {
-                const suiteReports = JSON.parse(raw) as SuiteJson[];
-                for (const suiteReport of suiteReports) {
-                    const suiteId = this.buildSuite(ws, suiteReport, leafKeyToTestItem, containerKeyToLeafKeys);
-                    if (suiteId) {
-                        discoveredSuiteIds.push(suiteId);
-                    }
-                }
-            } catch (e) { }
-            try { fs.unlinkSync(outJson); } catch { }
-        }
-        return discoveredSuiteIds;
-    }
-    // best-effort parser: look for spec reports and their container hierarchies
-    buildSuite(ws: vscode.WorkspaceFolder, report: SuiteJson, leafKeyToTestItem: Map<string, vscode.TestItem>, containerKeyToLeafKeys: Map<string, Set<string>>): string | undefined {
+            const seenIds = new Set<string>();
 
-        // create top-level suite item
-        const suiteFilePath = path.isAbsolute(report.SuitePath) ? report.SuitePath : path.join(ws.uri.fsPath, report.SuitePath);
-        const suiteLabel = report.SuiteDescription;
-        const suiteId = `${suiteFilePath}::${suiteLabel}`;
-        const suiteKey = this.makeSuiteKey(report.SuitePath);
-        let suiteTestItem = this.controller.items.get(suiteId);
-        if (!suiteTestItem) {
-            suiteTestItem = this.controller.createTestItem(suiteId, suiteLabel, vscode.Uri.file(suiteFilePath));
-            suiteTestItem.range = new vscode.Range(new vscode.Position(0, 0), new vscode.Position(0, 0));
-            this.controller.items.add(suiteTestItem);
-            this.itemMeta.set(suiteTestItem, { type: 'suite', suiteKey, suitePath: suiteFilePath, itemLabel: suiteLabel, descendantLeafKeys: new Set<string>() } as FullTestItemMeta);
-        }
-        suiteTestItem.busy = true;
+            for (const spec of report.SpecReports || []) {
+                const hierarchy = spec.ContainerHierarchyTexts || [];
+                const locations = spec.ContainerHierarchyLocations || [];
+                const containerPath: string[] = [];
+                // Walk down creating containers; the chain replaces any id-splitting ancestor lookup.
+                let parent: vscode.TestItem = suiteItem;
 
-        // Build new tree in memory first, then reconcile with existing children
-        const newRootMap = new Map<string, vscode.TestItem>();
-        const seenChildIds = new Set<string>();
+                for (let i = 0; i < hierarchy.length; i++) {
+                    const name = hierarchy[i];
+                    const loc = locations[i] || {};
+                    const file = loc.FileName || suitePath;
+                    const line = loc.LineNumber || 1;
+                    containerPath.push(name);
 
-        for (const spec of report.SpecReports) {
-            const containerHierarchy: string[] = spec.ContainerHierarchyTexts || [];
-            const locations: any[] = spec.ContainerHierarchyLocations || [];
-            const leaf = spec.LeafNodeText || 'unnamed';
-            const containerPath: string[] = [];
-
-            let parent: vscode.TestItem | undefined = suiteTestItem;
-            for (let i = 0; i < containerHierarchy.length; i++) {
-                const name = containerHierarchy[i];
-                const location = locations[i] || {};
-                const file = location.FileName || suiteFilePath;
-                const line = location.LineNumber || 1;
-
-                const containerId = parent.id + '::' + name;
-                seenChildIds.add(containerId);
-                let node = newRootMap.get(containerId);
-                containerPath.push(name);
-                if (!node) {
-                    // Check if node already exists in the current tree
-                    node = parent.children.get(containerId);
+                    const containerId = `${parent.id}::${name}`;
+                    seenIds.add(containerId);
+                    let node = parent.children.get(containerId);
                     if (!node) {
-                        // Create new node
                         node = this.controller.createTestItem(containerId, name, vscode.Uri.file(file));
-                        node.range = new vscode.Range(new vscode.Position((line as number) - 1, 0), new vscode.Position((line as number) - 1, 0));
-                        const containerKey = this.makeContainerKey(suiteKey, containerPath);
-                        this.itemMeta.set(node, { type: 'container', itemLabel: name, suiteKey, suitePath: suiteFilePath, containerPath: [...containerPath], file, line, containerKey, descendantLeafKeys: new Set<string>() } as FullTestItemMeta);
-                        if (!containerKeyToLeafKeys.has(containerKey)) { containerKeyToLeafKeys.set(containerKey, new Set<string>()); }
                         parent.children.add(node);
-                    } else {
-                        // Update existing node metadata
-                        const containerKey = this.makeContainerKey(suiteKey, containerPath);
-                        this.itemMeta.set(node, { type: 'container', itemLabel: name, suiteKey, suitePath: suiteFilePath, containerPath: [...containerPath], file, line, containerKey, descendantLeafKeys: new Set<string>() } as FullTestItemMeta);
-                        if (!containerKeyToLeafKeys.has(containerKey)) { containerKeyToLeafKeys.set(containerKey, new Set<string>()); }
                     }
-                    newRootMap.set(containerId, node);
+                    node.range = new vscode.Range(new vscode.Position(line - 1, 0), new vscode.Position(line - 1, 0));
+                    this.itemMeta.set(node, {
+                        type: 'container', itemLabel: name, suiteKey, suitePath,
+                        containerPath: [...containerPath], file, line,
+                        containerKey: makeContainerKey(suiteKey, containerPath),
+                    });
+                    parent = node;
                 }
-                parent = node;
-            }
 
-            // create the leaf spec
-            const specId = parent.id + '::' + leaf;
-            seenChildIds.add(specId);
-            const specLocation = spec.LeafNodeLocation || {};
-            const specFile = specLocation.FileName || suiteFilePath;
-            const specLine = specLocation.LineNumber || 1;
+                const leaf = spec.LeafNodeText || 'unnamed';
+                const loc = spec.LeafNodeLocation || {};
+                const file = loc.FileName || suitePath;
+                const line = loc.LineNumber || 1;
 
-            let testItem = parent.children.get(specId);
-            if (!testItem) {
-                // Create new test item
-                testItem = this.controller.createTestItem(specId, leaf, vscode.Uri.file(specFile));
-                testItem.range = new vscode.Range(new vscode.Position((specLine as number) - 1, 0), new vscode.Position((specLine as number) - 1, 0));
-                parent.children.add(testItem);
-            } else {
-                // Update existing test item's range if needed
-                testItem.range = new vscode.Range(new vscode.Position((specLine as number) - 1, 0), new vscode.Position((specLine as number) - 1, 0));
-            }
+                // Specs with identical text in one container get distinct ids.
+                const baseId = `${parent.id}::${LEAF_ID_MARK}${leaf}`;
+                let specId = baseId;
+                for (let n = 2; seenIds.has(specId); n++) { specId = `${baseId} #${n}`; }
+                seenIds.add(specId);
 
-            // compute keys and store meta
-            const leafKey = this.makeLeafKey(specFile, specLine, suiteKey, containerPath, leaf);
-            const fallbackLeafKey = this.makeFallbackLeafKey(suiteKey, containerPath, leaf);
-            this.itemMeta.set(testItem, { type: 'leaf', itemLabel: leaf, suiteKey, suitePath: suiteFilePath, containerPath: [...containerPath], file: specFile, line: specLine, leafText: leaf, leafKey, fallbackLeafKey } as FullTestItemMeta);
-            leafKeyToTestItem.set(leafKey, testItem);
-            leafKeyToTestItem.set(fallbackLeafKey, testItem);
-
-            // register leafKey with ancestor containers and suite
-            let ancestor: vscode.TestItem | undefined = parent;
-            while (ancestor) {
-                const m = this.itemMeta.get(ancestor) as FullTestItemMeta | undefined;
-                if (m) {
-                    if (!m.descendantLeafKeys) { m.descendantLeafKeys = new Set<string>(); }
-                    m.descendantLeafKeys.add(leafKey);
-                    if (m.containerKey) {
-                        const set = containerKeyToLeafKeys.get(m.containerKey)!;
-                        set.add(leafKey);
-                    }
+                let item = parent.children.get(specId);
+                if (!item) {
+                    item = this.controller.createTestItem(specId, leaf, vscode.Uri.file(file));
+                    parent.children.add(item);
                 }
-                if (ancestor === suiteTestItem) { break; }
-                const parentId = ancestor.id.substring(0, ancestor.id.lastIndexOf('::'));
-                ancestor = parentId ? this.findTestItemByIdPrefix(parentId) : undefined;
+                item.range = new vscode.Range(new vscode.Position(line - 1, 0), new vscode.Position(line - 1, 0));
+                this.itemMeta.set(item, {
+                    type: 'leaf', itemLabel: leaf, suiteKey, suitePath,
+                    containerPath: [...containerPath], file, line, leafText: leaf,
+                    leafKey: makeLeafKey(suiteKey, containerPath, leaf, loc.FileName, loc.LineNumber),
+                });
             }
+
+            this.removeStaleChildren(suiteItem, seenIds);
+        } finally {
+            suiteItem.busy = false;
         }
-
-        // Remove children that no longer exist (recursively)
-        this.removeStaleChildren(suiteTestItem, seenChildIds);
-
-        suiteTestItem.busy = false;
         return suiteId;
     }
 
-
-    // helper to recursively remove stale children not seen in current discovery
-    // Note: seenIds contains IDs for all levels of the hierarchy, so we can use it
-    // to check at each level whether a child should be kept or removed
+    // Recursively drop children that were not seen in the current discovery pass.
     private removeStaleChildren(parent: vscode.TestItem, seenIds: Set<string>) {
         const toDelete: string[] = [];
         parent.children.forEach((child) => {
             if (!seenIds.has(child.id)) {
                 toDelete.push(child.id);
             } else {
-                // Recursively check children's descendants
                 this.removeStaleChildren(child, seenIds);
             }
         });
-        toDelete.forEach(id => parent.children.delete(id));
+        toDelete.forEach((id) => parent.children.delete(id));
     }
 
-    // helper to find test item by id, searching the full tree recursively
-    findTestItemByIdPrefix(prefix: string): vscode.TestItem | undefined {
-        const exact = this.controller.items.get(prefix);
-        if (exact) { return exact; }
-        for (const [, item] of this.controller.items) {
-            const found = this._findInChildren(item, prefix);
-            if (found) { return found; }
-        }
-        return undefined;
-    }
-
-    private _findInChildren(item: vscode.TestItem, id: string): vscode.TestItem | undefined {
-        const direct = item.children.get(id);
-        if (direct) { return direct; }
-        for (const [, child] of item.children) {
-            const found = this._findInChildren(child, id);
-            if (found) { return found; }
-        }
-        return undefined;
-    }
-
-    // key helpers
-    makeSuiteKey(suitePath: string) {
-        return path.resolve(suitePath);
-    }
-    makeContainerKey(suiteKey: string, containerPath: string[]) {
-        return `${suiteKey}::C::${containerPath.map((s) => s.replace(/::/g, '\\::')).join('::')}`;
-    }
-    makeLeafKey(file?: string, line?: number, suiteKey?: string, containerPath: string[] = [], leafText?: string) {
-        if (file && line) {
-            return `${path.resolve(file)}:${line}`;
-        }
-        return this.makeFallbackLeafKey(suiteKey || '.', containerPath, leafText);
-    }
-    makeFallbackLeafKey(suiteKey: string, containerPath: string[], leafText?: string) {
-        return `${suiteKey}::L::${containerPath.map((s) => s.replace(/::/g, '\\::')).join('::')}::${leafText || ''}`;
-    }
+    // ---- running -------------------------------------------------------------------
 
     async runHandler(request: vscode.TestRunRequest, token: vscode.CancellationToken) {
         const run = this.controller.createTestRun(request);
-
-        const toRun: vscode.TestItem[] = [];
-        if (request.include) {
-            request.include.forEach((t) => toRun.push(t));
-        } else {
-            this.controller.items.forEach((i) => toRun.push(i));
-        }
-
-        for (const t of toRun) {
-            if (request.profile?.kind === vscode.TestRunProfileKind.Debug) {
-                await this.executeTestItem(t, run, token, true);
-            } else {
-                await this.executeTestItem(t, run, token);
+        const isDebug = request.profile?.kind === vscode.TestRunProfileKind.Debug;
+        try {
+            for (const target of this.planTargets(request, isDebug)) {
+                if (token.isCancellationRequested) { break; }
+                await this.executeTarget(target, run, token, isDebug);
             }
+        } finally {
+            run.end();
         }
-
-        run.end();
     }
 
-    async executeTestItem(item: vscode.TestItem, run: vscode.TestRun, token: vscode.CancellationToken, isDebug?: boolean) {
-        run.started(item);
-
-        // Read all configuration once up-front to avoid redundant getConfiguration() calls
-        const ginkgoPath = this.getGinkgoPath();
-        const envVars = this.getEnvironmentVariables();
-        const buildTags = this.getBuildTags();
-
-        const meta = this.itemMeta.get(item) as FullTestItemMeta | undefined;
-
-        const wf = item.uri ? vscode.workspace.getWorkspaceFolder(item.uri) : undefined;
-        const cwd = meta?.file ? path.dirname(meta.file) : (wf?.uri.fsPath || meta?.suitePath || process.cwd());
-
-        const outJson = path.join(os.tmpdir(), `ginkgo_run_report_${Date.now()}_${process.pid}.json`);
-        let exitCode = 0;
-        let args: string[] = [];
-        let argPrefix = '--';
-
-        if (isDebug) { argPrefix = '-ginkgo.'; }
-        if (meta?.type === 'container') {
-            // prefer running the container by the file:line available on the container node
-            if (meta.file && meta.line) {
-                args = [`${argPrefix}json-report=${outJson}`, `${argPrefix}focus-file=${meta.file}:${meta.line}`];
-            } else {
-                const focus = meta.containerPath?.join('::') || meta.leafText || '';
-                args = [`${argPrefix}json-report=${outJson}`, `${argPrefix}focus=${focus}`];
+    /**
+     * Turn a run request into process invocations: honours `exclude`, drops items already covered by an
+     * included ancestor, and collapses a plain "run all" into one `ginkgo run -r` per workspace folder.
+     */
+    private planTargets(request: vscode.TestRunRequest, isDebug: boolean): RunTarget[] {
+        const excluded = new Set((request.exclude || []).map((i) => i.id));
+        const isExcluded = (item: vscode.TestItem): boolean => {
+            for (let cur: vscode.TestItem | undefined = item; cur; cur = cur.parent) {
+                if (excluded.has(cur.id)) { return true; }
             }
-        } else if (meta?.type === 'leaf') {
-            args = [`${argPrefix}json-report=${outJson}`, `${argPrefix}focus-file=${meta.file}:${meta.line}`];
-        } else {
-            args = [`${argPrefix}json-report=${outJson}`, '-r'];
-        }
-
-        if (isDebug) {
-            const dbgName = `Ginkgo Debug ${Date.now()}`;
-            try {
-                const env = { ...process.env, ...envVars };
-
-                const debugConfig: any = {
-                    name: dbgName,
-                    type: 'go',
-                    request: 'launch',
-                    mode: 'auto',
-                    program: meta?.file || meta?.suitePath || 'unknown',
-                    args: args,
-                    cwd: cwd || undefined,
-                    env: env,
-                };
-
-                // Add build tags to debug config if specified
-                if (buildTags.length > 0) {
-                    debugConfig.buildFlags = `-tags=${buildTags.join(',')}`;
-                }
-
-                this.appendOutput(run, `debugging: ${meta?.itemLabel || item.label} ${args.join(' ')}\r\n\r\n`);
-
-                const started = await vscode.debug.startDebugging(wf, debugConfig);
-                if (!started) {
-                    this.appendOutput(run, 'Debug session failed to start\r\n');
-                    return;
-                }
-
-                // Wait for the debug session to terminate before parsing results
-                await new Promise<void>((resolve) => {
-                    let completed = false;
-
-                    const finish = () => {
-                        if (completed) {
-                            return;
-                        }
-                        completed = true;
-                        sub.dispose();
-                        cancelSub.dispose();
-                        resolve();
-                    };
-
-                    const sub = vscode.debug.onDidTerminateDebugSession((session) => {
-                        if (session.name === dbgName) {
-                            finish();
-                        }
-                    });
-
-                    const cancelSub = token.onCancellationRequested(() => {
-                        finish();
-                        vscode.debug.stopDebugging();
-                    });
-                });
-            } catch (e) {
-                this.appendOutput(run, 'Build or debug failed: ' + String(e) + '\r\n');
-                return;
-            }
-        } else {
-
-
-            args = ['run', ...args];
-
-            // Add build tags for non-debug mode
-            if (buildTags.length > 0) {
-                args.push(`--tags=${buildTags.join(',')}`);
-            }
-
-            this.appendOutput(run, `${ginkgoPath} ${args.join(' ')}\r\n\r\n`);
-
-            // Get environment variables and merge with current env
-            const env = { ...process.env, ...envVars };
-
-            const proc = cp.spawn(ginkgoPath, args, { cwd: cwd || undefined, env });
-            token.onCancellationRequested(() => { try { proc.kill(); } catch { } });
-
-            proc.stdout.on('data', (c) => { const msg = String(c); this.appendOutput(run, msg.replace(/\n/g, '\r\n')); });
-            proc.stderr.on('data', (c) => this.appendOutput(run, String(c).replace(/\n/g, '\r\n')));
-
-            exitCode = await new Promise<number>((resolve) => proc.on('close', (code) => resolve(code ?? 0)));
-        }
-
-        const parsedSpecMap = new Map<string, any>();
-        try {
-            if (fs.existsSync(outJson)) {
-                const raw = fs.readFileSync(outJson, 'utf8');
-                const parsed = JSON.parse(raw) as SuiteJson[];
-                for (const suite of parsed) {
-                    const suiteKey = this.makeSuiteKey(suite.SuitePath);
-                    for (const s of suite.SpecReports) {
-                        const containers = s.ContainerHierarchyTexts || [];
-                        const loc = s.LeafNodeLocation || {};
-                        const pk = this.makeLeafKey(loc.FileName, loc.LineNumber, suiteKey, containers, s.LeafNodeText);
-                        parsedSpecMap.set(pk, s);
-                        const fk = this.makeFallbackLeafKey(suiteKey, containers, s.LeafNodeText);
-                        if (!parsedSpecMap.has(fk)) { parsedSpecMap.set(fk, s); }
-                    }
-                }
-            } else {
-                this.appendOutput(run, 'No ginkgo JSON report found\r\n');
-            }
-        } catch (e) {
-            this.appendOutput(run, 'Failed parsing ginkgo JSON: ' + String(e) + '\r\n');
-        } finally {
-            try { fs.unlinkSync(outJson); } catch { }
-        }
-
-        const applySpecToItem = (ti: vscode.TestItem, s: any) => {
-            const state = s.State || '';
-            if (state === 'passed') { run.passed(ti); return; }
-            if (state === 'skipped' || state === 'pending') { run.skipped(ti); return; }
-            const msg = (s.Failure && s.Failure.Message) || 'Failed';
-            run.failed(ti, new vscode.TestMessage(msg));
+            return false;
         };
 
-        if (meta?.type === 'leaf') {
-            const leafKey = meta.leafKey || this.makeLeafKey(meta.file, meta.line, meta.suiteKey, meta.containerPath || [], meta.leafText);
-            const s = parsedSpecMap.get(leafKey) || parsedSpecMap.get(meta.fallbackLeafKey || '');
-            if (s) {
-                const mapped = this.leafKeyToTestItem.get(leafKey) || this.leafKeyToTestItem.get(meta.fallbackLeafKey || leafKey) || item;
-                applySpecToItem(mapped, s);
-            } else {
-                if (exitCode === 0) { run.passed(item); } else { run.failed(item, new vscode.TestMessage('Failed')); }
+        const roots: vscode.TestItem[] = [];
+        this.controller.items.forEach((i) => roots.push(i));
+
+        if (!request.include && !isDebug && excluded.size === 0) {
+            const byWorkspace = new Map<string, vscode.TestItem[]>();
+            for (const root of roots) {
+                const ws = root.uri ? vscode.workspace.getWorkspaceFolder(root.uri) : undefined;
+                const key = ws?.uri.fsPath;
+                if (!key) { continue; }
+                byWorkspace.set(key, [...(byWorkspace.get(key) || []), root]);
             }
-            return;
+            return [...byWorkspace.entries()].map(([cwd, items]) => ({ kind: 'all' as const, items, cwd }));
         }
 
-        if (meta?.type === 'container' || meta?.type === 'suite') {
-            const descendants = meta.descendantLeafKeys || (meta.containerKey ? this.containerKeyToLeafKeys.get(meta.containerKey) || new Set<string>() : new Set<string>());
-            let aggState: 'failed' | 'passed' | 'skipped' = 'skipped';
-            let anyFound = false;
-            for (const lk of descendants) {
-                const mappedItem = this.leafKeyToTestItem.get(lk);
-                const s = parsedSpecMap.get(lk);
-                if (mappedItem && s) {
-                    anyFound = true;
-                    applySpecToItem(mappedItem, s);
-                    const st = s.State || '';
-                    if (st === 'failed') { aggState = 'failed'; }
-                    else if (st === 'passed' && aggState !== 'failed') { aggState = 'passed'; }
-                } else if (mappedItem) {
-                    anyFound = true;
-                    if (exitCode === 0) { run.passed(mappedItem); if (aggState !== 'failed') { aggState = 'passed'; } }
-                    else { run.failed(mappedItem, new vscode.TestMessage('Failed')); aggState = 'failed'; }
+        const wanted = (request.include ? [...request.include] : roots).filter((i) => !isExcluded(i));
+        const wantedIds = new Set(wanted.map((i) => i.id));
+        const targets: RunTarget[] = [];
+        for (const item of wanted) {
+            let covered = false;
+            for (let p = item.parent; p; p = p.parent) {
+                if (wantedIds.has(p.id)) { covered = true; break; }
+            }
+            if (covered) { continue; }
+            const meta = this.itemMeta.get(item);
+            if (!meta) { continue; }
+            targets.push({ kind: meta.type, items: [item], cwd: meta.suitePath, meta });
+        }
+        return targets;
+    }
+
+    private async executeTarget(target: RunTarget, run: vscode.TestRun, token: vscode.CancellationToken, isDebug: boolean) {
+        target.items.forEach((i) => run.started(i));
+
+        const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ginkgo-run-'));
+        const outJson = path.join(outDir, 'report.json');
+        try {
+            const args = buildRunArgs({
+                kind: target.kind,
+                outJson,
+                isDebug,
+                buildTags: this.getBuildTags(),
+                file: target.meta?.file,
+                line: target.meta?.line,
+            });
+            const label = target.items.length === 1 ? target.items[0].label : `${target.items.length} suites`;
+
+            const outcome = isDebug
+                ? await this.runDebugSession(target, label, args, run, token)
+                : await this.runGinkgo(target, args, run, token);
+
+            const hasReport = fs.existsSync(outJson);
+            let index = new Map<string, SpecReport[]>();
+            if (hasReport) {
+                try {
+                    const reports = JSON.parse(fs.readFileSync(outJson, 'utf8')) as SuiteJson[];
+                    index = indexReports(reports, this.workspacePathFor(target));
+                } catch (e) {
+                    this.appendOutput(run, 'Failed parsing ginkgo JSON: ' + String(e) + '\r\n');
+                    target.items.forEach((i) => run.errored(i, new vscode.TestMessage('Failed parsing ginkgo JSON: ' + String(e))));
+                    return;
                 }
             }
-            if (anyFound) {
-                if (aggState === 'failed') { run.failed(item, new vscode.TestMessage('One or more child tests failed')); }
-                else if (aggState === 'passed') { run.passed(item); }
-                else { run.skipped(item); }
-            } else {
-                if (exitCode === 0) { run.passed(item); } else { run.failed(item, new vscode.TestMessage('Failed')); }
-            }
-            return;
-        }
 
-        for (const [k, ti] of this.leafKeyToTestItem.entries()) {
-            if (ti.label === item.label) {
-                const s = parsedSpecMap.get(k);
-                if (s) { applySpecToItem(ti, s); }
-                else if (exitCode === 0) { run.passed(ti); } else { run.failed(ti, new vscode.TestMessage('Failed')); }
+            switch (classifyOutcome(outcome, hasReport)) {
+                case 'cancelled':
+                    target.items.forEach((i) => run.skipped(i));
+                    break;
+                case 'error': {
+                    const msg = describeOutcome(outcome);
+                    this.appendOutput(run, msg + '\r\n');
+                    target.items.forEach((i) => run.errored(i, new vscode.TestMessage(msg)));
+                    break;
+                }
+                default: {
+                    const used = new Map<string, number>();
+                    target.items.forEach((i) => this.reportItem(i, index, used, run));
+                }
             }
+        } catch (e) {
+            const msg = 'Run failed: ' + String(e);
+            this.appendOutput(run, msg + '\r\n');
+            target.items.forEach((i) => run.errored(i, new vscode.TestMessage(msg)));
+        } finally {
+            try { fs.rmSync(outDir, { recursive: true, force: true }); } catch { }
         }
     }
+
+    private workspacePathFor(target: RunTarget): string {
+        const uri = target.items[0]?.uri;
+        const ws = uri ? vscode.workspace.getWorkspaceFolder(uri) : undefined;
+        return ws?.uri.fsPath || target.cwd;
+    }
+
+    private async runGinkgo(target: RunTarget, args: string[], run: vscode.TestRun, token: vscode.CancellationToken): Promise<RunOutcome> {
+        const ginkgoPath = this.getGinkgoPath();
+        this.appendOutput(run, `${ginkgoPath} ${args.join(' ')}\r\n\r\n`);
+        return this.spawnProcess(ginkgoPath, args, {
+            cwd: target.cwd,
+            token,
+            onOutput: (s) => this.appendOutput(run, s.replace(/\r?\n/g, '\r\n')),
+        });
+    }
+
+    /** Start a Go debug session and wait for it to end. Resolves with a cancelled outcome if the token fires. */
+    private async runDebugSession(target: RunTarget, label: string, args: string[], run: vscode.TestRun, token: vscode.CancellationToken): Promise<RunOutcome> {
+        const dbgName = `Ginkgo Debug ${Date.now()}`;
+        const buildTags = this.getBuildTags();
+        const env = { ...process.env, ...this.getEnvironmentVariables() };
+        const wf = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(target.cwd));
+
+        const debugConfig: vscode.DebugConfiguration = {
+            name: dbgName,
+            type: 'go',
+            request: 'launch',
+            mode: 'test',
+            program: target.cwd,
+            args,
+            cwd: target.cwd,
+            env,
+        };
+        if (buildTags.length > 0) {
+            debugConfig.buildFlags = `-tags=${buildTags.join(',')}`;
+        }
+
+        this.appendOutput(run, `debugging: ${label} ${args.join(' ')}\r\n\r\n`);
+
+        let session: vscode.DebugSession | undefined;
+        let cancelled = false;
+        const subs: vscode.Disposable[] = [];
+        try {
+            const ended = new Promise<void>((resolve) => {
+                subs.push(vscode.debug.onDidStartDebugSession((s) => { if (s.name === dbgName) { session = s; } }));
+                subs.push(vscode.debug.onDidTerminateDebugSession((s) => { if (s.name === dbgName) { resolve(); } }));
+                subs.push(token.onCancellationRequested(async () => {
+                    cancelled = true;
+                    // Await the stop so the session has finished before we return.
+                    try { await vscode.debug.stopDebugging(session); } catch { }
+                    resolve();
+                }));
+            });
+
+            const started = await vscode.debug.startDebugging(wf, debugConfig);
+            if (!started) {
+                return { code: null, signal: null, cancelled: false, spawnError: 'Debug session failed to start' };
+            }
+            await ended;
+            // A debug session has no exit code; success/failure comes from the report.
+            return { code: 0, signal: null, cancelled };
+        } catch (e) {
+            return { code: null, signal: null, cancelled: false, spawnError: 'Build or debug failed: ' + String(e) };
+        } finally {
+            subs.forEach((s) => s.dispose());
+        }
+    }
+
+    /**
+     * Record results for an item and everything under it. Returns the aggregate state so parents can
+     * be derived from their leaves. Specs missing from the report are marked skipped, never passed.
+     */
+    private reportItem(item: vscode.TestItem, index: Map<string, SpecReport[]>, used: Map<string, number>, run: vscode.TestRun): 'passed' | 'failed' | 'skipped' {
+        const meta = this.itemMeta.get(item);
+
+        if (meta?.type === 'leaf') {
+            const key = meta.leafKey || '';
+            const reports = index.get(key);
+            if (!reports || reports.length === 0) {
+                run.skipped(item);
+                return 'skipped';
+            }
+            const n = used.get(key) || 0;
+            used.set(key, n + 1);
+            const spec = reports[Math.min(n, reports.length - 1)];
+            const result = specResult(spec.State);
+            const duration = spec.RunTime ? spec.RunTime / 1e6 : undefined;
+            if (result === 'passed') { run.passed(item, duration); }
+            else if (result === 'skipped') { run.skipped(item); }
+            else { run.failed(item, this.failureMessage(spec), duration); }
+            return result;
+        }
+
+        let agg: 'passed' | 'failed' | 'skipped' = 'skipped';
+        for (const [, child] of item.children) {
+            const r = this.reportItem(child, index, used, run);
+            if (r === 'failed') { agg = 'failed'; }
+            else if (r === 'passed' && agg !== 'failed') { agg = 'passed'; }
+        }
+        if (agg === 'failed') { run.failed(item, new vscode.TestMessage('One or more child tests failed')); }
+        else if (agg === 'passed') { run.passed(item); }
+        else { run.skipped(item); }
+        return agg;
+    }
+
+    private failureMessage(spec: SpecReport): vscode.TestMessage {
+        const text = spec.Failure?.Message || `Spec ${spec.State || 'failed'}`;
+        const msg = new vscode.TestMessage(text);
+        const loc = spec.Failure?.Location;
+        if (loc?.FileName && loc.LineNumber) {
+            msg.location = new vscode.Location(vscode.Uri.file(loc.FileName), new vscode.Position(loc.LineNumber - 1, 0));
+        }
+        return msg;
+    }
+
+    // ---- helpers -------------------------------------------------------------------
 
     /** Write to both the test run output and the persistent output channel. */
     appendOutput(run: vscode.TestRun, msg: string) {
@@ -611,25 +615,54 @@ export class GinkgoTestController {
         this.outputChannel.append(msg.replace(/\r\n/g, '\n'));
     }
 
-    execProcess(cmd: string, args: string[], opts: cp.SpawnOptions = {}): Promise<void> {
-        return new Promise((resolve, reject) => {
-            // Merge environment variables from config with provided options
-            const envVars = this.getEnvironmentVariables();
-            const mergedOpts = {
-                ...opts,
-                env: { ...process.env, ...envVars, ...(opts.env || {}) }
+    /**
+     * Spawn a process and always resolve with how it ended (never rejects). Tracks the process so
+     * `dispose()` can kill it, and kills it when the token is cancelled.
+     */
+    spawnProcess(cmd: string, args: string[], opts: { cwd?: string; token?: vscode.CancellationToken; onOutput?: (s: string) => void }): Promise<RunOutcome> {
+        return new Promise<RunOutcome>((resolve) => {
+            const env = { ...process.env, ...this.getEnvironmentVariables() };
+            let cancelled = false;
+            let settled = false;
+            let cancelSub: vscode.Disposable | undefined;
+
+            const finish = (outcome: Omit<RunOutcome, 'cancelled'>) => {
+                if (settled) { return; }
+                settled = true;
+                cancelSub?.dispose();
+                resolve({ ...outcome, cancelled });
             };
 
-            const p = cp.spawn(cmd, args, mergedOpts);
-            p.stdout?.on('data', (c) => { this.outputChannel.append(String(c)); });
-            p.stderr?.on('data', (c) => { this.outputChannel.append(String(c)); });
-            p.on('error', (e) => reject(e));
-            p.on('close', (code) => {
-                if (code === 0) {
-                    resolve();
-                } else {
-                    reject(new Error('non-zero'));
-                }
+            let proc: cp.ChildProcess;
+            try {
+                proc = cp.spawn(cmd, args, { cwd: opts.cwd, env });
+            } catch (e) {
+                finish({ code: null, signal: null, spawnError: `Failed to start '${cmd}': ${String(e)}` });
+                return;
+            }
+            this._activeProcs.add(proc);
+
+            cancelSub = opts.token?.onCancellationRequested(() => {
+                cancelled = true;
+                try { proc.kill(); } catch { }
+            });
+            if (opts.token?.isCancellationRequested) {
+                cancelled = true;
+                try { proc.kill(); } catch { }
+            }
+
+            proc.stdout?.on('data', (c) => opts.onOutput?.(String(c)));
+            proc.stderr?.on('data', (c) => opts.onOutput?.(String(c)));
+            proc.on('error', (e: NodeJS.ErrnoException) => {
+                this._activeProcs.delete(proc);
+                const message = e.code === 'ENOENT'
+                    ? `Command '${cmd}' not found. Make sure it is installed and in your PATH, or set 'ginkgoTestAdapter.ginkgoPath'.`
+                    : `Failed to run '${cmd}': ${e.message}`;
+                finish({ code: null, signal: null, spawnError: message });
+            });
+            proc.on('close', (code, signal) => {
+                this._activeProcs.delete(proc);
+                finish({ code, signal });
             });
         });
     }

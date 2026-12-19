@@ -31,6 +31,10 @@
       {
         "command": "ginkgo-test-adapter.debugTest",
         "title": "Ginkgo: Debug Test"
+      },
+      {
+        "command": "ginkgo-test-adapter.refreshTests",
+        "title": "Ginkgo: Refresh Tests"
       }
     ],
     "configuration": {
@@ -39,12 +43,14 @@
         "ginkgoTestAdapter.ginkgoPath": {
           "type": "string",
           "default": "ginkgo",
-          "description": "Path to the ginkgo executable"
+          "description": "Path to the ginkgo executable",
+          "scope": "machine"
         },
         "ginkgoTestAdapter.environmentVariables": {
           "type": "object",
           "default": {},
-          "description": "Environment variables to be set when running/debugging tests via the extension"
+          "description": "Environment variables to be set when running/debugging tests via the extension",
+          "scope": "machine"
         },
         "ginkgoTestAdapter.buildTags": {
           "type": "array",
@@ -55,6 +61,18 @@
           "description": "Build tags to be set when running/debugging tests via the extension"
         }
       }
+    },
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "ginkgo-test-adapter.runTest",
+          "when": "false"
+        },
+        {
+          "command": "ginkgo-test-adapter.debugTest",
+          "when": "false"
+        }
+      ]
     }
   },
   "scripts": {
@@ -64,16 +82,35 @@
     "pretest": "npm run compile && npm run lint",
     "lint": "eslint src",
     "test": "vscode-test",
-    "deploy": "vsce publish --yarn"
+    "deploy": "vsce publish"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.10",
     "@types/node": "^22.19.11",
     "@types/vscode": "^1.109.0",
-    "@vscode/test-cli": "^0.0.12",
-    "@vscode/test-electron": "^2.5.2",
+    "@vscode/test-cli": "^0.0.16",
+    "@vscode/test-electron": "^4.0.0",
     "eslint": "^9.39.1",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.48.1"
+  },
+  "license": "MIT",
+  "keywords": [
+    "ginkgo",
+    "go",
+    "golang",
+    "test",
+    "testing",
+    "bdd"
+  ],
+  "bugs": {
+    "url": "https://github.com/jrussellsmyth/ginkgo-test-adapter/issues"
+  },
+  "homepage": "https://github.com/jrussellsmyth/ginkgo-test-adapter#readme",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Running Ginkgo compiles and executes code from the workspace and uses a configurable executable."
+    }
   }
 }

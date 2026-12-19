@@ -14,6 +14,12 @@ suite('Extension Test Suite', () => {
 	});
 
 	test('CodeLens provider is registered', async () => {
+		// Activation is lazy (onLanguage / onStartupFinished), so activate explicitly
+		// instead of racing the host's startup.
+		const ext = vscode.extensions.getExtension('jrussellsmyth.ginkgo-test-adapter');
+		assert.ok(ext, 'extension should be installed in the test host');
+		await ext.activate();
+
 		// Check that commands are registered
 		const commands = await vscode.commands.getCommands(true);
 		assert.ok(commands.includes('ginkgo-test-adapter.runTest'), 'runTest command should be registered');

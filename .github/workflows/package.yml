@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # Lets the job request a GitHub OIDC token for Marketplace Trusted Publishing.
+      id-token: write
 
     steps:
     - name: Checkout code
@@ -60,10 +62,11 @@ jobs:
         vsce package --out "$VSIX_FILE"
         echo "vsix_file=$VSIX_FILE" >> $GITHUB_OUTPUT
 
+    # Authenticates with a short-lived GitHub OIDC token instead of a stored PAT.
+    # Needs a Trusted Publishing policy for this repo and workflow file on the
+    # Marketplace publisher, and @vscode/vsce 4.0.0 or later.
     - name: Publish to VS Code Marketplace
-      run: vsce publish --packagePath "${{ steps.package_step.outputs.vsix_file }}"
-      env:
-        VSCE_PAT: ${{ secrets.VSCE_PAT }}
+      run: vsce publish --oidc --packagePath "${{ steps.package_step.outputs.vsix_file }}"
 
     - name: Commit and tag version
       run: |
